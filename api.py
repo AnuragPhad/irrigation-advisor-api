@@ -130,7 +130,18 @@ class IrrigationAdvisor:
                 features.append(0.0)
         return features, soil_moisture
 
-    def recommend_irrigation(self, sm, soil_factor, crop_stage, avg_precip, days_since_last_irrigation):
+    # Fetch 5-day rainfall from Open-Meteo
+    def fetch_5day_rainfall(self):
+        url = (
+            f"https://api.open-meteo.com/v1/forecast?"
+            f"latitude={self.lat}&longitude={self.lon}&daily=precipitation_sum&forecast_days=5&timezone=UTC"
+        )
+        response = requests.get(url)
+        response.raise_for_status()
+        data = response.json()
+        return data["daily"]["precipitation_sum"]
+
+    def recommend_irrigation(self, sm, soil_factor, crop_stage, avg_precip, days_since_last_irrigation, future_rainfall):
         stage_factor = self.stage_factor_map.get(crop_stage, 1.0)
         effective_sm = sm * soil_factor
         base_days = 10 * stage_factor
@@ -140,7 +151,15 @@ class IrrigationAdvisor:
             dsl_adjust = 2
         else:
             dsl_adjust = max(0, 5 - 0.3 * (days_since_last_irrigation - 2))
-        recommended_days = base_days - soil_adjust + precip_adjust + dsl_adjust
+        # NEW: Future 5-day rainfall forecast adjustment
+        forecast_rain = sum(future_rainfall)
+        if forecast_rain > 20:         # heavy rain expected → postpone irrigation
+            forecast_adjust = 4
+        elif forecast_rain > 10:       # moderate rain → small delay
+            forecast_adjust = 2
+        else:                          # little/no rain → irrigate sooner
+            forecast_adjust = 0
+        recommended_days = base_days - soil_adjust + precip_adjust + dsl_adjust +forecast_adjust
         return max(1, round(recommended_days, 1))
 
 
@@ -157,9 +176,8 @@ def recommend_irrigation():
     start_date = (datetime.strptime(data["current_date"], "%Y-%m-%d") - timedelta(days=7)).strftime("%Y-%m-%d")
     end_date = data["current_date"]
     features, sm = advisor.fetch_soil_features_and_moisture(start_date, end_date)
-    next_irrigation_days = advisor.recommend_irrigation(
-        sm, soil_factor, crop_stage, avg_precip, data["days_since_last_irrigation"]
-    )
+    future_rainfall = advisor.fetch_5day_rainfall()
+    next_irrigation_days = advisor.recommend_irrigation(sm, soil_factor, crop_stage, avg_precip, data["days_since_last_irrigation"],future_rainfall)
 
     return jsonify({
         "crop_type": data["crop_type"],
@@ -170,6 +188,7 @@ def recommend_irrigation():
         "soil_factor": soil_factor,
         "daily_precipitation": daily_precip,
         "average_precip_mm": avg_precip,
+        "future_5day_rainfall_mm": future_rainfall,
         "soil_moisture": sm,
         "recommend_next_irrigation_in_days": next_irrigation_days,
         "features": features
